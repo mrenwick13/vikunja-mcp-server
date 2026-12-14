@@ -121,6 +121,29 @@ export async function updateTaskMerged(
   );
 }
 
+// Vikunja's POST /tasks/bulk has the same full-replace semantics as
+// POST /tasks/{id}: every field not in the body is reset, which unassigned
+// everyone and blanked descriptions (HomeLab #206, 14/12/2026). So bulk
+// updates go through the same read-merge-write as a single update, one task
+// at a time. Not atomic: each task succeeds or fails on its own, and failures
+// are reported rather than aborting the rest.
+export async function bulkUpdateMerged(
+  client: VikunjaClient,
+  taskIds: number[],
+  changes: Record<string, unknown>,
+): Promise<{ tasks: VikunjaTask[]; failed: Array<{ id: number; error: string }> }> {
+  const tasks: VikunjaTask[] = [];
+  const failed: Array<{ id: number; error: string }> = [];
+  for (const id of taskIds) {
+    try {
+      tasks.push(await updateTaskMerged(client, id, changes));
+    } catch (error) {
+      failed.push({ id, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { tasks, failed };
+}
+
 function renderTaskList(
   tasks: VikunjaTask[],
   page: number,
@@ -507,9 +530,9 @@ The task remains in its project; this changes only its bucket assignment within 
     "vikunja_bulk_update_tasks",
     {
       title: "Bulk update tasks",
-      description: `Apply the same field changes to many tasks atomically (1-50 task IDs). Useful for mass priority changes, marking many tasks done, or relocating to a project.
+      description: `Apply the same field changes to many tasks (1-50 task IDs). Useful for mass priority changes or marking many tasks done.
 
-This calls Vikunja's /tasks/bulk endpoint. The 'fields' object describes which fields to update; only those listed are written.`,
+Each task is updated in turn with a read-merge-write, so only the fields listed change and assignees, descriptions and other fields are kept. Not atomic: a task that fails is reported and the rest still apply.`,
       inputSchema: BulkUpdateTasksInputSchema.shape,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
@@ -522,19 +545,13 @@ This calls Vikunja's /tasks/bulk endpoint. The 'fields' object describes which f
         }
         normaliseTaskDates(fields);
         const fieldNames = Object.keys(fields);
-        const result = await client.post<unknown>("/tasks/bulk", {
-          task_ids: parsed.task_ids,
-          fields: fieldNames,
-          values: fields,
-        });
-        const tasks = Array.isArray(result) ? (result as VikunjaTask[]) : [];
-        const summary = tasks.length
-          ? tasks.map((t) => `- ${summariseTask(t)}`).join("\n")
-          : "Bulk update completed; server returned no per-task echo.";
+        const { tasks, failed } = await bulkUpdateMerged(client, parsed.task_ids, fields);
+        const lines = tasks.map((t) => `- ${summariseTask(t)}`);
+        for (const f of failed) lines.push(`- FAILED task ${f.id}: ${f.error}`);
         return renderResponse(
           parsed.response_format,
-          `# Bulk update\n\nApplied ${fieldNames.join(", ") || "(no changes)"} to ${parsed.task_ids.length} task(s).\n\n${summary}`,
-          { updated: tasks.length, tasks } as unknown as Record<string, unknown>,
+          `# Bulk update\n\nApplied ${fieldNames.join(", ") || "(no changes)"} to ${tasks.length} of ${parsed.task_ids.length} task(s).\n\n${lines.join("\n")}`,
+          { updated: tasks.length, tasks, failed } as unknown as Record<string, unknown>,
         );
       } catch (error) {
         return renderError(handleApiError(error, "vikunja_bulk_update_tasks"));
